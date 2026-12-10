@@ -30,7 +30,7 @@ iter-sbx start claude
 ## Install
 
 ```bash
-brew install <github-user>/tap/iter-sbx
+brew install rayannelana14/tap/iter-sbx
 ```
 
 Requirements: macOS 13+, [Lima](https://lima-vm.io) 2.x (installed by Homebrew as a dependency).

@@ -12,6 +12,8 @@ iter-sbx start claude
 
 `start` boots the VM if needed and opens the agent directly, already inside the sandbox. When the last terminal of that sandbox closes, the VM shuts down on its own.
 
+![iter-sbx demo: inside the sandbox the agent has no sudo, cannot write to /etc, reaches only allowed domains and cannot resolve DNS](.github/assets/demo.gif)
+
 > **Status: 0.1, early.** The building blocks were tested by hand on macOS + Lima 2.x; the full `create` flow still needs more real-world runs. Read the [threat model](docs/threat-model.md) before trusting it with anything important.
 
 ## What the sandbox does

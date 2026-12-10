@@ -1,0 +1,2 @@
+# README-only assets: kept out of release tarballs (and so out of Homebrew installs).
+/.github/assets export-ignore

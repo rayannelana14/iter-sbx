@@ -1,0 +1,21 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck nftables
+      - run: make lint
+      - run: sudo make test   # root lets the nftables syntax check run
+
+  macos:
+    # runs the CLI under the Bash 3.2 that ships with macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: /bin/bash --version | head -1
+      - run: /bin/bash tests/run.sh

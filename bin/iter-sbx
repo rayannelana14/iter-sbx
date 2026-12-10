@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# iter-sbx: sandboxed Lima VMs for AI coding agents on macOS.
+# Compatible with the Bash 3.2 that ships with macOS.
+set -euo pipefail
+
+ITER_SBX_VERSION="0.1.0"
+
+# ---------------------------------------------------------------- paths
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+ROOT="$(cd "$(dirname "$self")/.." && pwd -P)"
+GUEST_DIR="${ITER_SBX_GUEST_DIR:-$ROOT/libexec/iter-sbx/guest}"
+CONF_DIR="${ITER_SBX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/iter-sbx}"
+LIMACTL="${ITER_SBX_LIMACTL:-limactl}"
+
+# shellcheck source=libexec/iter-sbx/guest/lib.sh
+. "$GUEST_DIR/lib.sh"
+
+# ---------------------------------------------------------------- defaults
+DEFAULT_CPUS=4
+DEFAULT_MEMORY=8
+DEFAULT_DISK=50
+NL='
+'
+CR="$(printf '\r')"
+
+# ---------------------------------------------------------------- helpers
+die()  { printf 'iter-sbx: %s\n' "$*" >&2; exit 1; }
+info() { printf '==> %s\n' "$*"; }
+is_tty() { [ -t 0 ] && [ -t 1 ]; }
+
+abs_dir() { (cd "$1" 2>/dev/null && pwd -P); }
+
+conf_file() { printf '%s/%s.conf' "$CONF_DIR" "$1"; }
+
+conf_get() { # conf_get <file> <KEY>
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in "$2="*) printf '%s' "${line#*=}"; return 0 ;; esac
+  done < "$1"
+  return 0
+}
+
+join_list() { sbx_list "$*" | paste -sd, - ; }
+
+need_limactl() {
+  command -v "$LIMACTL" >/dev/null 2>&1 || die "Lima is not installed. Run: brew install lima"
+}
+
+vm_status() { "$LIMACTL" list --format '{{.Status}}' "$1" 2>/dev/null || true; }
+
+validate_name() {
+  printf '%s' "$1" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$' \
+    || die "invalid name '$1': use lowercase letters, numbers and hyphens (max 32)"
+}
+
+validate_mount() {
+  local dir="$1" home
+  home="$(abs_dir "$HOME")"
+  [ -d "$dir" ] || die "folder not found: $dir"
+  # The .conf file has one KEY=value per line: a line break in the path could add fake keys.
+  case "$dir" in *"$NL"*|*"$CR"*) die "refusing a folder whose path contains a line break: $dir" ;; esac
+  case "$dir" in
+    /|/Users|/Volumes|/System|/Library|/Applications|/private|/etc|/usr|/opt|/opt/homebrew)
+      die "refusing to mount a system folder: $dir" ;;
+  esac
+  [ "$dir" != "$home" ] || die "refusing to mount your whole home folder: mount only the project folder"
+  case "$home/" in "$dir"/*) die "refusing to mount a folder that contains your home folder: $dir" ;; esac
+  case "$dir/" in
+    "$home/.ssh/"*|"$home/.aws/"*|"$home/.config/"*|"$home/Library/"*)
+      die "refusing to mount a folder with credentials or settings: $dir" ;;
+  esac
+}
+
+validate_agents() {
+  local a
+  for a in $(sbx_list "$1"); do
+    case " $ITER_SBX_KNOWN_AGENTS " in *" $a "*) ;; *) die "unknown agent '$a' (known: $ITER_SBX_KNOWN_AGENTS)" ;; esac
+  done
+}
+
+validate_domains() {
+  local d
+  for d in $(sbx_list "$1"); do sbx_valid_domain "$d" || die "invalid domain: $d"; done
+}
+
+validate_ports() {
+  local p
+  for p in $(sbx_list "$1"); do sbx_valid_port "$p" || die "invalid port or range: $p"; done
+}
+
+validate_number() { printf '%s' "$2" | grep -Eq '^[0-9]+$' && [ "$2" -gt 0 ] || die "$1 must be a positive whole number: $2"; }
+
+# Find the sandbox whose mounted folder contains $1 (the deepest match wins).
+resolve_by_dir() {
+  local dir="$1" f mount best="" best_len=0
+  [ -d "$CONF_DIR" ] || return 0
+  for f in "$CONF_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    mount="$(conf_get "$f" MOUNT)"
+    case "$dir/" in
+      "$mount"/*)
+        if [ "${#mount}" -gt "$best_len" ]; then best="$(conf_get "$f" NAME)"; best_len="${#mount}"; fi ;;
+    esac
+  done
+  printf '%s' "$best"
+}
+
+write_conf() { # write_conf <file> ; uses globals
+  mkdir -p "$CONF_DIR"
+  chmod 700 "$CONF_DIR"
+  cat > "$1" <<EOF
+# iter-sbx sandbox configuration. Change it with 'iter-sbx update'.
+NAME=$NAME
+MOUNT=$MOUNT
+MOUNT_MODE=$MOUNT_MODE
+CPUS=$CPUS
+MEMORY=$MEMORY
+DISK=$DISK
+AGENTS=$AGENTS
+DOMAINS=$DOMAINS
+PORTS=$PORTS
+DNS=$DNS
+BWRAP=$BWRAP
+ROSETTA=$ROSETTA
+AUTO_STOP=$AUTO_STOP
+EOF
+}
+
+load_conf_globals() { # load_conf_globals <file>
+  NAME="$(conf_get "$1" NAME)";       MOUNT="$(conf_get "$1" MOUNT)"
+  MOUNT_MODE="$(conf_get "$1" MOUNT_MODE)"
+  CPUS="$(conf_get "$1" CPUS)";       MEMORY="$(conf_get "$1" MEMORY)"; DISK="$(conf_get "$1" DISK)"
+  AGENTS="$(conf_get "$1" AGENTS)";   DOMAINS="$(conf_get "$1" DOMAINS)"; PORTS="$(conf_get "$1" PORTS)"
+  DNS="$(conf_get "$1" DNS)";         BWRAP="$(conf_get "$1" BWRAP)";     ROSETTA="$(conf_get "$1" ROSETTA)"
+  AUTO_STOP="$(conf_get "$1" AUTO_STOP)"; [ -n "$AUTO_STOP" ] || AUTO_STOP=on
+}
+
+provision() { # provision <name> <conf file> [upgrade]
+  local name="$1" conf="$2" upgrade="${3:-0}" f
+  info "Configuring the sandbox inside the VM (this takes a few minutes the first time)"
+  "$LIMACTL" shell --workdir / "$name" rm -rf /tmp/iter-sbx
+  "$LIMACTL" shell --workdir / "$name" mkdir -p /tmp/iter-sbx
+  for f in lib.sh versions.sh agents.sh provision.sh selftest.sh iter-sbx-run; do
+    "$LIMACTL" cp "$GUEST_DIR/$f" "$name:/tmp/iter-sbx/$f"
+  done
+  "$LIMACTL" cp "$conf" "$name:/tmp/iter-sbx/sbx.conf"
+  if ! "$LIMACTL" shell --workdir / "$name" sudo env ITER_SBX_UPGRADE="$upgrade" bash /tmp/iter-sbx/provision.sh /tmp/iter-sbx/sbx.conf; then
+    die "configuring the sandbox in VM '$name' failed (see the error above). The sandbox is NOT ready: fix the problem and run 'iter-sbx update --name $name'. Full log: 'iter-sbx shell --name $name', then 'sudo cat /var/log/iter-sbx/provision.log'."
+  fi
+  "$LIMACTL" shell --workdir / "$name" rm -rf /tmp/iter-sbx
+}
+
+ensure_running() {
+  case "$(vm_status "$1")" in
+    Running) ;;
+    "") die "VM '$1' does not exist in Lima. Recreate it with 'iter-sbx create'." ;;
+    *) info "Starting VM '$1'"; "$LIMACTL" start "$1" >/dev/null ;;
+  esac
+}
+
+pick_name() { # sets NAME from --name or the current folder
+  if [ -z "${NAME:-}" ]; then
+    NAME="$(resolve_by_dir "$(pwd -P)")"
+    [ -n "$NAME" ] || die "no sandbox mounts this folder. Run it inside a project folder, pass --name, or create one with 'iter-sbx create'."
+  fi
+  validate_name "$NAME"
+  [ -f "$(conf_file "$NAME")" ] || die "sandbox '$NAME' not found. See 'iter-sbx list'."
+}
+
+# ---------------------------------------------------------------- sessions
+# Each 'start'/'shell' registers its PID. When the last session of a VM ends
+# (exit, Ctrl+D or the terminal window closed), the VM is stopped in the background.
+session_dir() { printf '%s/sessions/%s' "$CONF_DIR" "$1"; }
+
+live_sessions() { # live_sessions <name>: count other live sessions, pruning stale ones
+  local dir f pid n=0
+  dir="$(session_dir "$1")"
+  [ -d "$dir" ] || { echo 0; return 0; }
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    pid="${f##*/}"
+    [ "$pid" = "$$" ] && continue
+    if kill -0 "$pid" 2>/dev/null; then n=$((n+1)); else rm -f "$f"; fi
+  done
+  echo "$n"
+}
+
+SESSION_NAME=""
+START_HINT=""
+session_end() {
+  [ -n "$SESSION_NAME" ] || return 0
+  local name="$SESSION_NAME" auto
+  SESSION_NAME=""
+  rm -f "$(session_dir "$name")/$$"
+  auto="$(conf_get "$(conf_file "$name")" AUTO_STOP 2>/dev/null)"
+  [ "${auto:-on}" = "on" ] || return 0
+  if [ "$(live_sessions "$name")" -eq 0 ]; then
+    printf 'iter-sbx: last session closed, stopping VM %s in the background\n' "$name" 2>/dev/null || true
+    nohup "$LIMACTL" stop "$name" >/dev/null 2>&1 &
+  fi
+}
+
+run_session() { # run_session <name> <limactl shell args...>
+  local name="$1" status=0
+  shift
+  mkdir -p "$(session_dir "$name")"
+  : > "$(session_dir "$name")/$$"
+  SESSION_NAME="$name"
+  trap 'session_end' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  "$LIMACTL" shell "$@" || status=$?
+  if [ "$status" -eq 127 ] && [ -n "$START_HINT" ]; then
+    printf 'iter-sbx: %s\n' "$START_HINT" >&2
+  fi
+  exit "$status"
+}
+
+# ---------------------------------------------------------------- commands
+usage() {
+  cat <<EOF
+iter-sbx $ITER_SBX_VERSION - sandboxed Lima VMs for AI coding agents
+
+Usage:
+  iter-sbx create  --name NAME --mount DIR [options]   create and configure a sandbox
+  iter-sbx start   [AGENT] [--name NAME]                start the VM and open the agent
+  iter-sbx start   NAME [-a AGENT]                      same, choosing the sandbox by name (from any folder)
+  iter-sbx shell   [--name NAME]                        admin shell inside the VM (not sandboxed)
+  iter-sbx update  [--name NAME] [options]              change network/security/agents and re-apply
+  iter-sbx check   [NAME]                               re-run the sandbox self-test (changes nothing)
+  iter-sbx stop    [--name NAME]                        stop the VM
+  iter-sbx delete  --name NAME [--yes]                  delete the VM and its configuration
+  iter-sbx list                                         list sandboxes
+  iter-sbx version
+
+Without --name, start/shell/update/stop use the sandbox that mounts the current folder.
+When the last 'start' or 'shell' terminal of a sandbox closes, its VM is stopped (see --no-auto-stop).
+
+Create options:
+  -n, --name NAME          sandbox and VM name (required)
+  -m, --mount DIR          project folder to mount (required)
+      --cpus N             default: $DEFAULT_CPUS
+      --memory GB          default: $DEFAULT_MEMORY
+      --disk GB            default: $DEFAULT_DISK
+      --read-only          mount the project read-only
+      --no-rosetta         do not enable Rosetta (Apple Silicon)
+      --no-auto-stop       keep the VM running after the last terminal closes
+
+Agent, network and security options (create and update):
+  -a, --agent LIST         claude, codex, gemini, copilot (repeatable or comma list); default: all
+      --allow-domain LIST  extra domains the agent may reach through the proxy (subdomains included)
+      --allow-port LIST    local ports the agent may connect to, e.g. 1433,5672,5055 or 10000-10002
+      --allow-dns          let the agent make DNS queries (blocked by default)
+      --no-bwrap           run the agent without bubblewrap (less isolation)
+Update only:
+      --reset-domains      replace the extra domains instead of adding to them
+      --reset-ports        replace the allowed ports instead of adding to them
+      --upgrade-agents     reinstall the agents (versions are pinned in libexec/iter-sbx/guest/versions.sh)
+      --bwrap              turn bubblewrap back on
+      --block-dns          block DNS again
+      --auto-stop / --no-auto-stop   stop (or not) the VM when its last terminal closes
+EOF
+}
+
+cmd_create() {
+  NAME=""; MOUNT=""; CPUS=$DEFAULT_CPUS; MEMORY=$DEFAULT_MEMORY; DISK=$DEFAULT_DISK
+  MOUNT_MODE=rw; AGENTS=""; DOMAINS=""; PORTS=""; DNS=block; BWRAP=on; ROSETTA=auto; AUTO_STOP=on
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      -m|--mount) MOUNT="${2:-}"; shift 2 ;;
+      --cpus) CPUS="${2:-}"; shift 2 ;;
+      --memory) MEMORY="${2:-}"; shift 2 ;;
+      --disk) DISK="${2:-}"; shift 2 ;;
+      --read-only) MOUNT_MODE=ro; shift ;;
+      --no-rosetta) ROSETTA=off; shift ;;
+      --no-auto-stop) AUTO_STOP=off; shift ;;
+      -a|--agent) AGENTS="$AGENTS,${2:-}"; shift 2 ;;
+      --allow-domain) DOMAINS="$DOMAINS,${2:-}"; shift 2 ;;
+      --allow-port) PORTS="$PORTS,${2:-}"; shift 2 ;;
+      --allow-dns) DNS=allow; shift ;;
+      --no-bwrap) BWRAP=off; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for create: $1" ;;
+    esac
+  done
+
+  if [ -z "$NAME" ]; then
+    is_tty || die "--name is required"
+    printf 'Sandbox name: '; read -r NAME
+  fi
+  if [ -z "$MOUNT" ]; then
+    is_tty || die "--mount is required"
+    printf 'Project folder to mount [%s]: ' "$(pwd -P)"; read -r MOUNT
+    [ -n "$MOUNT" ] || MOUNT="$(pwd -P)"
+  fi
+  case "$MOUNT" in "~"*) MOUNT="$HOME${MOUNT#\~}" ;; esac
+
+  validate_name "$NAME"
+  MOUNT="$(abs_dir "$MOUNT")" || die "folder not found: $MOUNT"
+  validate_mount "$MOUNT"
+  validate_number cpus "$CPUS"; validate_number memory "$MEMORY"; validate_number disk "$DISK"
+  AGENTS="$(join_list "$AGENTS")"
+  [ -n "$AGENTS" ] || AGENTS="$(join_list "$ITER_SBX_KNOWN_AGENTS")"
+  validate_agents "$AGENTS"
+  DOMAINS="$(join_list "$DOMAINS")"; validate_domains "$DOMAINS"
+  PORTS="$(join_list "$PORTS")";     validate_ports "$PORTS"
+
+  local conf existing
+  conf="$(conf_file "$NAME")"
+  [ ! -f "$conf" ] || die "sandbox '$NAME' already exists (see 'iter-sbx list')"
+  existing="$(resolve_by_dir "$MOUNT")"
+  if [ -n "$existing" ] && [ "$(conf_get "$(conf_file "$existing")" MOUNT)" = "$MOUNT" ]; then
+    die "folder already used by sandbox '$existing'"
+  fi
+
+  need_limactl
+  [ -z "$(vm_status "$NAME")" ] || die "a Lima VM named '$NAME' already exists"
+
+  local rosetta_flag=""
+  if [ "$ROSETTA" = "auto" ]; then
+    if [ "$(uname -m)" = "arm64" ]; then ROSETTA=on; else ROSETTA=off; fi
+  fi
+  [ "$ROSETTA" = "on" ] && rosetta_flag="--rosetta"
+  local mount_spec="$MOUNT:w"
+  [ "$MOUNT_MODE" = "ro" ] && mount_spec="$MOUNT"
+
+  write_conf "$conf"
+  info "Creating VM '$NAME' ($CPUS CPUs, ${MEMORY} GB RAM, ${DISK} GB disk), mounting $MOUNT ($MOUNT_MODE)"
+  # shellcheck disable=SC2086
+  if ! "$LIMACTL" create --name="$NAME" --mount-only "$mount_spec" \
+        --cpus="$CPUS" --memory="$MEMORY" --disk="$DISK" $rosetta_flag --tty=false template:docker; then
+    rm -f "$conf"; die "limactl create failed"
+  fi
+  "$LIMACTL" start "$NAME"
+  provision "$NAME" "$conf"
+  cat <<EOF
+
+Sandbox '$NAME' is ready.
+  cd "$MOUNT"
+  iter-sbx start $( [ "$(sbx_list "$AGENTS" | wc -l | tr -d ' ')" -eq 1 ] || echo "<agent>" )
+Agents: $AGENTS
+EOF
+}
+
+is_agent_word() { case " $ITER_SBX_KNOWN_AGENTS bash " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# iter-sbx start [AGENT]              sandbox from the current folder
+# iter-sbx start NAME [-a AGENT]      sandbox by name, from anywhere
+# iter-sbx start [AGENT] --name NAME
+cmd_start() {
+  local agent="" positional=""
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      -a|--agent) [ -z "$agent" ] || die "only one agent at a time"; agent="${2:-}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option for start: $1" ;;
+      *) [ -z "$positional" ] || die "too many arguments for start: $1"; positional="$1"; shift ;;
+    esac
+  done
+  if [ -n "$positional" ]; then
+    if [ -z "$agent" ] && is_agent_word "$positional"; then
+      agent="$positional"                       # iter-sbx start claude
+    elif [ -z "$NAME" ]; then
+      if [ -z "$agent" ] && [ ! -f "$(conf_file "$positional")" ]; then
+        die "unknown agent or sandbox: $positional (agents: $ITER_SBX_KNOWN_AGENTS; sandboxes: 'iter-sbx list')"
+      fi
+      NAME="$positional"                        # iter-sbx start myvm [-a claude]
+    else
+      die "unexpected argument for start: $positional"
+    fi
+  fi
+  [ -z "$agent" ] || is_agent_word "$agent" \
+    || die "unknown agent '$agent' (known: $ITER_SBX_KNOWN_AGENTS, or bash)"
+  pick_name
+  local conf mount workdir
+  conf="$(conf_file "$NAME")"
+  mount="$(conf_get "$conf" MOUNT)"
+  workdir="$(pwd -P)"
+  case "$workdir/" in "$mount"/*) ;; *) workdir="$mount" ;; esac
+  need_limactl
+  ensure_running "$NAME"
+  START_HINT="if the error above is 'iter-sbx-run: command not found', the sandbox in VM '$NAME' was never fully configured. Run 'iter-sbx update --name $NAME' and check its output."
+  # shellcheck disable=SC2086
+  run_session "$NAME" --workdir "$workdir" "$NAME" iter-sbx-run $agent
+}
+
+cmd_shell() {
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      *) die "unknown option for shell: $1" ;;
+    esac
+  done
+  pick_name
+  need_limactl
+  ensure_running "$NAME"
+  local workdir mount
+  mount="$(conf_get "$(conf_file "$NAME")" MOUNT)"
+  workdir="$(pwd -P)"
+  case "$workdir/" in "$mount"/*) ;; *) workdir=/ ;; esac
+  run_session "$NAME" --workdir "$workdir" "$NAME"
+}
+
+cmd_update() {
+  local add_agents="" add_domains="" add_ports="" reset_domains=0 reset_ports=0 upgrade=0
+  local set_dns="" set_bwrap="" set_auto=""
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      -a|--agent) add_agents="$add_agents,${2:-}"; shift 2 ;;
+      --allow-domain) add_domains="$add_domains,${2:-}"; shift 2 ;;
+      --allow-port) add_ports="$add_ports,${2:-}"; shift 2 ;;
+      --reset-domains) reset_domains=1; shift ;;
+      --reset-ports) reset_ports=1; shift ;;
+      --allow-dns) set_dns=allow; shift ;;
+      --block-dns) set_dns=block; shift ;;
+      --no-bwrap) set_bwrap=off; shift ;;
+      --bwrap) set_bwrap=on; shift ;;
+      --upgrade-agents) upgrade=1; shift ;;
+      --auto-stop) set_auto=on; shift ;;
+      --no-auto-stop) set_auto=off; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for update: $1" ;;
+    esac
+  done
+  pick_name
+  local conf; conf="$(conf_file "$NAME")"
+  load_conf_globals "$conf"
+
+  validate_agents "$add_agents"; validate_domains "$add_domains"; validate_ports "$add_ports"
+  AGENTS="$(join_list "$AGENTS,$add_agents")"
+  if [ "$reset_domains" = 1 ]; then DOMAINS="$(join_list "$add_domains")"; else DOMAINS="$(join_list "$DOMAINS,$add_domains")"; fi
+  if [ "$reset_ports" = 1 ]; then PORTS="$(join_list "$add_ports")"; else PORTS="$(join_list "$PORTS,$add_ports")"; fi
+  [ -z "$set_dns" ] || DNS="$set_dns"
+  [ -z "$set_bwrap" ] || BWRAP="$set_bwrap"
+
+  # auto-stop only changes behaviour on the Mac: no need to touch the VM
+  if [ -n "$set_auto" ] && [ -z "$add_agents$add_domains$add_ports$set_dns$set_bwrap" ] \
+     && [ "$reset_domains$reset_ports$upgrade" = "000" ]; then
+    AUTO_STOP="$set_auto"; write_conf "$conf"; info "auto-stop: $AUTO_STOP"; return 0
+  fi
+  [ -z "$set_auto" ] || AUTO_STOP="$set_auto"
+  write_conf "$conf"
+  need_limactl
+  ensure_running "$NAME"
+  provision "$NAME" "$conf" "$upgrade"
+}
+
+# iter-sbx check [NAME]: re-run the self-test in an existing VM (nothing is changed).
+cmd_check() {
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option for check: $1" ;;
+      *) [ -z "$NAME" ] || die "too many arguments for check: $1"; NAME="$1"; shift ;;
+    esac
+  done
+  pick_name
+  need_limactl
+  local was status=0
+  was="$(vm_status "$NAME")"
+  ensure_running "$NAME"
+  "$LIMACTL" shell --workdir / "$NAME" sudo bash /usr/local/lib/iter-sbx/selftest.sh || status=$?
+  # leave the VM as we found it
+  if [ "$was" != "Running" ]; then info "Stopping VM '$NAME' again"; "$LIMACTL" stop "$NAME" >/dev/null 2>&1 || true; fi
+  [ "$status" -eq 0 ] || die "self-test failed for '$NAME'. If it says the self-test was not found, run 'iter-sbx update --name $NAME'."
+}
+
+cmd_stop() {
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in -n|--name) NAME="${2:-}"; shift 2 ;; *) die "unknown option for stop: $1" ;; esac
+  done
+  pick_name
+  need_limactl
+  "$LIMACTL" stop "$NAME"
+}
+
+cmd_delete() {
+  local yes=0
+  NAME=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) NAME="${2:-}"; shift 2 ;;
+      -y|--yes) yes=1; shift ;;
+      *) die "unknown option for delete: $1" ;;
+    esac
+  done
+  [ -n "$NAME" ] || die "--name is required for delete"
+  if [ "$yes" != 1 ]; then
+    is_tty || die "pass --yes to delete without a prompt"
+    printf "Delete VM '%s' and everything inside it (agent logins, Docker data)? The project folder is not touched. [y/N] " "$NAME"
+    local answer; read -r answer
+    case "$answer" in y|Y|yes) ;; *) echo "Cancelled."; exit 0 ;; esac
+  fi
+  need_limactl
+  if [ -n "$(vm_status "$NAME")" ]; then "$LIMACTL" delete --force "$NAME"; fi
+  rm -f "$(conf_file "$NAME")"
+  info "Deleted '$NAME'"
+}
+
+cmd_list() {
+  local f name status
+  printf '%-20s %-10s %-24s %s\n' NAME STATUS AGENTS MOUNT
+  [ -d "$CONF_DIR" ] || return 0
+  for f in "$CONF_DIR"/*.conf; do
+    [ -f "$f" ] || continue
+    name="$(conf_get "$f" NAME)"
+    status="$(vm_status "$name")"
+    printf '%-20s %-10s %-24s %s\n' "$name" "${status:-missing}" "$(conf_get "$f" AGENTS)" "$(conf_get "$f" MOUNT)"
+  done
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    create) cmd_create "$@" ;;
+    start)  cmd_start "$@" ;;
+    shell)  cmd_shell "$@" ;;
+    update) cmd_update "$@" ;;
+    check)  cmd_check "$@" ;;
+    stop)   cmd_stop "$@" ;;
+    delete|rm) cmd_delete "$@" ;;
+    list|ls) cmd_list ;;
+    version|--version|-v) echo "iter-sbx $ITER_SBX_VERSION" ;;
+    help|--help|-h) usage ;;
+    *) die "unknown command: $cmd (see 'iter-sbx help')" ;;
+  esac
+}
+
+main "$@"

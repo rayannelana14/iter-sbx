@@ -1,0 +1,74 @@
+#!/bin/bash
+# iter-sbx-run: start an AI agent as the 'agent' user, inside bubblewrap, in the mounted project.
+# Installed in the VM at /usr/local/bin/iter-sbx-run. Called by 'iter-sbx start' on the Mac.
+#   iter-sbx-run [agent]     claude | codex | gemini | copilot (optional when only one is installed)
+#   iter-sbx-run bash        a shell inside the sandbox, for testing
+set -euo pipefail
+
+# shellcheck source=libexec/iter-sbx/guest/lib.sh
+. /usr/local/lib/iter-sbx-lib.sh
+sbx_load_conf /etc/iter-sbx/sbx.conf
+
+die() { echo "iter-sbx: $*" >&2; exit 1; }
+
+installed="$(sbx_list "$ITER_SBX_AGENTS")"
+target="${1:-}"
+[ $# -gt 0 ] && shift
+if [ -z "$target" ]; then
+  [ "$(printf '%s\n' "$installed" | wc -l)" -eq 1 ] \
+    || die "more than one agent in this sandbox, choose one: $(echo "$installed" | tr '\n' ' ')"
+  target="$installed"
+fi
+
+if [ "$target" = "bash" ]; then
+  cmd=(bash)
+else
+  printf '%s\n' "$installed" | grep -qx "$target" \
+    || die "agent '$target' is not installed in this sandbox (installed: $(echo "$installed" | tr '\n' ' '))"
+  cmd=("$(sbx_agent_command "$target")")
+fi
+cmd+=("$@")
+
+mount="${ITER_SBX_MOUNT:?}"
+case "$PWD/" in
+  "$mount"/*) ;;
+  *) die "run inside the project folder ($mount)" ;;
+esac
+
+proxy="http://127.0.0.1:$ITER_SBX_PROXY_PORT"
+envs=(
+  HOME=/home/agent USER=agent LOGNAME=agent SHELL=/bin/bash
+  PATH=/usr/local/bin:/usr/bin:/bin
+  TERM="${TERM:-xterm-256color}" COLORTERM="${COLORTERM:-}" LANG=C.UTF-8
+  HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy" http_proxy="$proxy" https_proxy="$proxy"
+  "NO_PROXY=localhost,127.0.0.1" "no_proxy=localhost,127.0.0.1"
+  NODE_USE_ENV_PROXY=1
+  DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+)
+# Extra variables for the agent (e.g. dev database credentials), managed by the VM admin.
+while IFS= read -r line; do
+  case "$line" in ''|'#'*) continue ;; esac
+  printf '%s' "$line" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' && envs+=("$line")
+done < <(sudo cat /etc/iter-sbx/agent.env 2>/dev/null || true)
+
+if [ "${ITER_SBX_BWRAP:-on}" = "off" ]; then
+  echo "iter-sbx: WARNING: running without bubblewrap (--no-bwrap)" >&2
+  exec sudo -u agent env -i "${envs[@]}" bash -c 'cd "$1" && shift && exec "$@"' _ "$PWD" "${cmd[@]}"
+fi
+
+bind="--bind"
+[ "${ITER_SBX_MOUNT_MODE:-rw}" = "ro" ] && bind="--ro-bind"
+
+exec sudo -u agent env -i "${envs[@]}" \
+  bwrap \
+    --ro-bind /usr /usr \
+    --symlink usr/bin /bin --symlink usr/sbin /sbin \
+    --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --ro-bind /etc /etc \
+    --proc /proc --dev /dev --tmpfs /tmp \
+    --bind /home/agent /home/agent \
+    "$bind" "$mount" "$mount" \
+    --chdir "$PWD" \
+    --unshare-all --share-net \
+    --die-with-parent \
+    "${cmd[@]}"
